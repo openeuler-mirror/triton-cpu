@@ -18,6 +18,7 @@
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Tensor/Transforms/Transforms.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -97,7 +98,8 @@ public:
                 linalg::LinalgDialect, affine::AffineDialect, scf::SCFDialect,
                 tensor::TensorDialect, bufferization::BufferizationDialect,
                 triton::TritonDialect, ttx::TritonTilingExtDialect,
-                tts::TritonStructuredDialect, LLVM::LLVMDialect>();
+                tts::TritonStructuredDialect, LLVM::LLVMDialect,
+                vector::VectorDialect>();
   }
 
   void runOnOperation() override {
@@ -120,7 +122,7 @@ public:
         cf::ControlFlowDialect, tensor::TensorDialect,
         bufferization::BufferizationDialect, ttx::TritonTilingExtDialect,
         tts::TritonStructuredDialect, memref::MemRefDialect, 
-        LLVM::LLVMDialect>();
+        LLVM::LLVMDialect, vector::VectorDialect>();
 
     target.addLegalOp<ModuleOp>();
 

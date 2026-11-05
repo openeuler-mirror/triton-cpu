@@ -31,6 +31,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
@@ -119,10 +120,12 @@ class TritonToLinalgExperimentalPass
 public:
   void getDependentDialects(DialectRegistry &registry) const override {
 
+    // Nested scan conversion needs Vector loaded before its pipeline runs.
     registry.insert<func::FuncDialect, arith::ArithDialect, math::MathDialect,
                     linalg::LinalgDialect, affine::AffineDialect,
                     scf::SCFDialect, tensor::TensorDialect,
                     bufferization::BufferizationDialect, memref::MemRefDialect,
+                    vector::VectorDialect,
                     ttx::TritonTilingExtDialect, tts::TritonStructuredDialect,
                     tptr::TPtrDialect, ptr::PtrDialect, LLVM::LLVMDialect>();
   }

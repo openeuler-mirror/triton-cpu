@@ -23,6 +23,11 @@ from mlir.dialects.transform import structured, loop, vector, bufferization, ten
 ENABLE_FALLBACK = False
 
 
+def _acl_opt_enabled() -> bool:
+    """Return whether the ACL optimization bundle is enabled."""
+    return os.environ.get("TRITON_SHARED_ENABLE_ACL_OPT", "1") != "0"
+
+
 def _enable_linalg_tiling_pipeline() -> bool:
     """Return whether the experimental linalg tiling pipeline is enabled."""
     return os.getenv("TRITON_SHARED_ENABLE_LINALG_TILING_PIPELINE", "0") == "1"
@@ -547,6 +552,11 @@ class CPUBackend(BaseBackend):
 
     def _sve_transform(self, src: str, options) -> str:
         enable_linalg_tiling_pipeline = _enable_linalg_tiling_pipeline()
+        # Keep scan transfers intact until the dedicated vector post-pipeline.
+        preserve_cumsum_vector_transfers = (
+            _acl_opt_enabled()
+            and "triton_shared.cumsum_vector_scan" in src
+        )
 
         def linalg_opts():
             """Apply linalg-level optimizations before tiling."""
@@ -1182,34 +1192,43 @@ class CPUBackend(BaseBackend):
                     vector.ApplyTransferPermutationPatternsOp()
                     vector.ApplyLowerMultiReductionPatternsOp(lowering_strategy=vector.VectorMultiReductionLowering.InnerReduction)
                     # pass the split_transfer_strategy as a string attr
-                    vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
 
                 # 4) add lower_transfer
                 with InsertionPoint(transform.ApplyPatternsOp(funcs.result).patterns):
                     vector.ApplyLowerContractionPatternsOp()
                     vector.ApplyTransferPermutationPatternsOp()
                     vector.ApplyLowerMultiReductionPatternsOp(lowering_strategy=vector.VectorMultiReductionLowering.InnerReduction)
-                    vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
-                    vector.ApplyLowerTransferPatternsOp()
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplyLowerTransferPatternsOp()
 
                 # 5) add transfer_to_scf full_unroll = true
                 with InsertionPoint(transform.ApplyPatternsOp(funcs.result).patterns):
                     vector.ApplyLowerContractionPatternsOp()
                     vector.ApplyTransferPermutationPatternsOp()
                     vector.ApplyLowerMultiReductionPatternsOp(lowering_strategy=vector.VectorMultiReductionLowering.InnerReduction)
-                    vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
-                    vector.ApplyLowerTransferPatternsOp()
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplyLowerTransferPatternsOp()
                     # full_unroll is a boolean attribute
-                    vector.ApplyTransferToScfPatternsOp(full_unroll=True)
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplyTransferToScfPatternsOp(full_unroll=True)
 
                 # 6) add lower_shape_cast
                 with InsertionPoint(transform.ApplyPatternsOp(funcs.result).patterns):
                     vector.ApplyLowerContractionPatternsOp()
                     vector.ApplyTransferPermutationPatternsOp()
                     vector.ApplyLowerMultiReductionPatternsOp(lowering_strategy=vector.VectorMultiReductionLowering.InnerReduction)
-                    vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
-                    vector.ApplyLowerTransferPatternsOp()
-                    vector.ApplyTransferToScfPatternsOp(full_unroll=True)
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplyLowerTransferPatternsOp()
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplyTransferToScfPatternsOp(full_unroll=True)
                     vector.ApplyLowerShapeCastPatternsOp()
 
                 funcs = transform.ApplyRegisteredPassOp(
@@ -1224,9 +1243,12 @@ class CPUBackend(BaseBackend):
                     vector.ApplyLowerContractionPatternsOp()
                     vector.ApplyTransferPermutationPatternsOp()
                     vector.ApplyLowerMultiReductionPatternsOp(lowering_strategy=vector.VectorMultiReductionLowering.InnerReduction)
-                    vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
-                    vector.ApplyLowerTransferPatternsOp()
-                    vector.ApplyTransferToScfPatternsOp(full_unroll=True)
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplyLowerTransferPatternsOp()
+                    if not preserve_cumsum_vector_transfers:
+                        vector.ApplyTransferToScfPatternsOp(full_unroll=True)
                     vector.ApplyLowerShapeCastPatternsOp()
                     vector.ApplyLowerTransposePatternsOp()
 
@@ -1253,7 +1275,7 @@ class CPUBackend(BaseBackend):
                 result = transform.lower_to_llvm_new(
                     sequence.bodyTarget,
                     reassociate_fp_reductions=True,
-                    enable_arm_sve=True,
+                    enable_arm_sve=not preserve_cumsum_vector_transfers,
                     enable_index_optimizations=True,
                     vscale_range=self.sve_vscale,
                 )
@@ -1388,12 +1410,13 @@ class CPUBackend(BaseBackend):
                     [sequence.bodyTarget],
                 )
 
-                include_legalize = transform.IncludeOp(
-                    [],
-                    FlatSymbolRefAttr.get("main_type1_legalize"),
-                    transform.FailurePropagationMode.Propagate,
-                    [sequence.bodyTarget],
-                )
+                if not preserve_cumsum_vector_transfers:
+                    include_legalize = transform.IncludeOp(
+                        [],
+                        FlatSymbolRefAttr.get("main_type1_legalize"),
+                        transform.FailurePropagationMode.Propagate,
+                        [sequence.bodyTarget],
+                    )
 
 
                 # NOTE: pipeline_schedule skipped - requires unimplemented
@@ -1430,12 +1453,13 @@ class CPUBackend(BaseBackend):
                     )
                     transform.YieldOp([])
 
-                include7 = transform.IncludeOp(
-                    [],
-                    FlatSymbolRefAttr.get("main_type2_lower_to_llvm"),
-                    transform.FailurePropagationMode.Propagate,
-                    [sequence.bodyTarget],
-                )
+                if not preserve_cumsum_vector_transfers:
+                    include7 = transform.IncludeOp(
+                        [],
+                        FlatSymbolRefAttr.get("main_type2_lower_to_llvm"),
+                        transform.FailurePropagationMode.Propagate,
+                        [sequence.bodyTarget],
+                    )
 
                 transform.YieldOp([])
 
@@ -2363,6 +2387,25 @@ class CPUBackend(BaseBackend):
             f.write(output)
 
 
+    @staticmethod
+    def _add_cumsum_vector_post_pipeline(pm):
+        # Bufferize preserved transfers before converting the scan vectors to LLVM.
+        triton_shared.to_llir.add_convert_linalg_to_affine_loops(pm)
+        triton_shared.to_llir.add_empty_tensor_to_alloc_tensor(pm)
+        triton_shared.to_llir.add_one_shot_bufferize(pm)
+        triton_shared.to_llir.add_convert_vector_to_scf(pm)
+        triton_shared.to_llir.add_lower_affine(pm)
+        triton_shared.to_llir.add_convert_linalg_to_loops(pm)
+        triton_shared.to_llir.add_expand_strided_metadata(pm)
+        triton_shared.to_llir.add_convert_scf_to_cf(pm)
+        triton_shared.to_llir.add_convert_math_to_libm(pm)
+        triton_shared.to_llir.add_convert_vector_to_llvm(
+            pm, reassociate_fp_reductions=True)
+        triton_shared.to_llir.add_convert_to_llvm(pm)
+        triton_shared.to_llir.add_mark_nontemporal_loads(pm)
+        triton_shared.to_llir.add_promote_i1_to_i8(pm)
+
+
     @timer
     def _ttsharedir_to_llir(self, ttsharedir: str):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2377,6 +2420,10 @@ class CPUBackend(BaseBackend):
             mod = ir.parse_mlir_module(ttshared_path, context)
             pm = ir.pass_manager(context)
             pm.enable_debug()
+            use_cumsum_vector_post_pipeline = (
+                _acl_opt_enabled()
+                and "triton_shared.cumsum_vector_scan" in ttsharedir
+            )
 
 
             if os.environ.get("TRITON_SHARED_FORCE_SME_PIPELINE", "0") == "1" or \
@@ -2402,12 +2449,15 @@ class CPUBackend(BaseBackend):
                     pm_hoist.run(mod)
 
                     pm3 = ir.pass_manager(context)
-                    triton_shared.to_llir.add_convert_math_to_libm(pm3)
-                    triton_shared.to_llir.add_convert_vector_to_llvm(
-                        pm3, reassociate_fp_reductions=True)
-                    triton_shared.to_llir.add_convert_to_llvm(pm3)
-                    triton_shared.to_llir.add_mark_nontemporal_loads(pm3)
-                    triton_shared.to_llir.add_promote_i1_to_i8(pm3)
+                    if use_cumsum_vector_post_pipeline:
+                        self._add_cumsum_vector_post_pipeline(pm3)
+                    else:
+                        triton_shared.to_llir.add_convert_math_to_libm(pm3)
+                        triton_shared.to_llir.add_convert_vector_to_llvm(
+                            pm3, reassociate_fp_reductions=True)
+                        triton_shared.to_llir.add_convert_to_llvm(pm3)
+                        triton_shared.to_llir.add_mark_nontemporal_loads(pm3)
+                        triton_shared.to_llir.add_promote_i1_to_i8(pm3)
                     pm3.run(mod)
                     Path(os.path.join(kernel_debug_dir, "03_after_convert_to_llvm.mlir")).write_text(str(mod))
 
@@ -2429,12 +2479,15 @@ class CPUBackend(BaseBackend):
                     triton_shared.to_llir.add_transform_interpreter(pm)
                     triton_shared.to_llir.add_test_transform_dialect_erase_schedule(pm)
                     triton_shared.to_llir.add_hoist_static_allocs(pm)
-                    triton_shared.to_llir.add_convert_math_to_libm(pm)
-                    triton_shared.to_llir.add_convert_vector_to_llvm(
-                        pm, reassociate_fp_reductions=True)
-                    triton_shared.to_llir.add_convert_to_llvm(pm)
-                    triton_shared.to_llir.add_mark_nontemporal_loads(pm)
-                    triton_shared.to_llir.add_promote_i1_to_i8(pm)
+                    if use_cumsum_vector_post_pipeline:
+                        self._add_cumsum_vector_post_pipeline(pm)
+                    else:
+                        triton_shared.to_llir.add_convert_math_to_libm(pm)
+                        triton_shared.to_llir.add_convert_vector_to_llvm(
+                            pm, reassociate_fp_reductions=True)
+                        triton_shared.to_llir.add_convert_to_llvm(pm)
+                        triton_shared.to_llir.add_mark_nontemporal_loads(pm)
+                        triton_shared.to_llir.add_promote_i1_to_i8(pm)
                     triton_shared.to_llir.add_canonicalizer(pm)
                     triton_shared.to_llir.add_strip_debug_info(pm)
                     triton_shared.to_llir.add_llvm_legalize_float8_types(pm)
@@ -2578,7 +2631,12 @@ class CPUBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        return self.target
+        # Normalize unset and explicit enablement to one cache identity while
+        # keeping ACL and linalg modes independent.
+        return (
+            f"{self.target}-acl={int(_acl_opt_enabled())}"
+            f"-linalg={int(_enable_linalg_tiling_pipeline())}"
+        )
 
     # The CPU backend does not use any extra python modules, return an empty dictionary
     def get_module_map(self) -> Dict[str, ModuleType]:
