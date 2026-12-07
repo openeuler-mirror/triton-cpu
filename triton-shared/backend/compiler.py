@@ -373,6 +373,14 @@ class CPUOptions:
     # useful for kernels that use tl.exp2 and cannot call libm; set it as a
     # launch kwarg on such kernels.
     enable_fexpa_exp2: bool = False
+    # Opt-in unroll schedule at the legalize->loops boundary: pass
+    # unroll_size=N as a launch kwarg and the kernel's loops get
+    # LoopUnrollOp(factor=N) inside pipeline_schedule().  Kernels that do
+    # not pass it keep the None default -- the schedule is simply not
+    # emitted and their object bytes are unchanged.  (Guarded software
+    # pipelining via the loop-pipeline-guard pass is held back from this
+    # change for now.)
+    unroll_size: Optional[int] = None
     sanitize_overflow: bool = True
     vec_lib: Optional[str] = 'libsleef'
 
@@ -491,7 +499,16 @@ class CPUBackend(BaseBackend):
         args['enable_opt_o3'] = (
             os.environ.get("TRITON_SHARED_ENABLE_OPT_O3", "0") == "1"
         )
-        return CPUOptions(**args)
+        options = CPUOptions(**args)
+        # Fail with a clear message instead of a late "Parse MLIR file
+        # failed" from the transform-IR validity constraint (factor must
+        # be a positive integer; factor=1 is a documented no-op).
+        if options.unroll_size is not None and options.unroll_size < 1:
+            raise ValueError(
+                f"unroll_size must be a positive integer (1 leaves loop "
+                f"bodies unchanged), got {options.unroll_size}"
+            )
+        return options
 
     def get_codegen_implementation(self):
         codegen_fns = {"min_dot_size": lambda lhsType, rhsType: (1, 1, 1)}
@@ -1123,7 +1140,76 @@ class CPUBackend(BaseBackend):
 
 
 
+        # The original pipeline_schedule below used a PDL pattern guarded
+        # by the native constraint "isMicroKernel", which was never registered
+        # anywhere in the C++ backend -- the schedule was therefore dead code (skipped at both call sites).
+        # This replacement drops PDL entirely: it matches every scf.for reachable from the
+        # payload at the legalize->loops boundary and applies LoopUnrollOp
+        # directly per loop.  The whole schedule is option-gated
+        # (unroll_size, a CPUOptions field set as a kernel launch kwarg) so
+        # kernels that do not pass it stay bit-identical and other kernels
+        # are untouched; the unroll factor is the kwarg value itself
+        # (unroll_size=1 leaves loop bodies unchanged).
         def pipeline_schedule():
+            sequence = transform.NamedSequenceOp(
+                "pipeline_schedule",
+                [transform.AnyOpType.get()],
+                [transform.AnyOpType.get()],
+                arg_attrs=[{"transform.readonly": UnitAttr.get()}],
+            )
+
+            with InsertionPoint(sequence.body):
+                # Unroll-only schedule: match every scf.for reachable from
+                # the payload and apply LoopUnrollOp per loop.  Software
+                # pipelining via the loop-pipeline-guard pass is
+                # deliberately NOT part of this sequence -- it is held back
+                # from the submitted change for now; when it lands, apply
+                # it here at the function level (the transform interpreter
+                # requires IsolatedFromAbove payloads) BEFORE the scf.for
+                # match below: the guard may rewrite loops, which would
+                # invalidate handles matched earlier.
+                fors = structured.MatchOp.match_op_names(
+                    transform.AnyOpType.get(),
+                    sequence.bodyTarget,
+                    ["scf.for"]
+                )
+
+                foreach = transform.ForeachOp([], fors)
+                foreachBody = foreach.body.blocks.append(transform.AnyOpType.get())
+                with InsertionPoint(foreachBody):
+                    h = foreachBody.arguments[0]
+                    # Unroll this loop by the unroll_size kwarg value.
+                    # (Software pipelining via the loop-pipeline-guard pass
+                    # is held back from this change for now; when it lands,
+                    # apply it at the function level above the scf.for
+                    # match.)  This named sequence is only built when the
+                    # kernel opted in (unroll_size launch kwarg), see the
+                    # gated pipeline_schedule() call below.
+                    loop.LoopUnrollOp(h, factor=options.unroll_size)
+                    transform.YieldOp([])
+
+                # ApplyRegisteredPassOp consumes its operand -- derive a handle
+                # from the payload (never pass the raw sequence argument).
+                funcs = structured.MatchOp.match_op_names(
+                    transform.AnyOpType.get(),
+                    sequence.bodyTarget,
+                    ["func.func"]
+                )
+                p = transform.get_parent_op(
+                    transform.AnyOpType.get(), funcs.result, deduplicate=True)
+                res = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(), p, "cse")
+                res = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(), res, "canonicalize")
+                res = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(), res, "cse")
+
+                transform.YieldOp([sequence.bodyTarget])
+
+        # Retained for reference: the dead PDL variant.  It required the
+        # unimplemented "isMicroKernel" PDL native constraint (see NOTE at the
+        # original skip sites) and never executed.
+        def pipeline_schedule_pdl_reference():
             sequence = transform.NamedSequenceOp(
                 "pipeline_schedule",
                 [transform.AnyOpType.get()],
@@ -1441,6 +1527,21 @@ class CPUBackend(BaseBackend):
                 )
 
 
+                # Revive pipeline_schedule (unroll-only spike) at the
+                # legalize->loops boundary, option-gated on the unroll_size
+                # CPUOptions field: kernels that pass unroll_size=N at their
+                # call site opt in, all others compile unchanged.  The
+                # named sequence itself is only built for opted-in kernels
+                # (see the gated pipeline_schedule() call below).  Readonly
+                # include: payload handle unchanged.
+                if options.unroll_size is not None:
+                    pipeline_include = transform.IncludeOp(
+                        [transform.AnyOpType.get()],
+                        FlatSymbolRefAttr.get("pipeline_schedule"),
+                        transform.FailurePropagationMode.Propagate,
+                        [sequence.bodyTarget],
+                    )
+
                 # NOTE: pipeline_schedule skipped - requires unimplemented
                 # isMicroKernel PDL native constraint
 
@@ -1502,7 +1603,12 @@ class CPUBackend(BaseBackend):
                 main_bufferize()
                 legalize_schedule()
                 main_type1("legalize_schedule", "legalize")
-                # pipeline_schedule skipped - isMicroKernel not implemented
+                # pipeline_schedule is built (and included, see above) only
+                # for kernels that opted in via the unroll_size launch kwarg:
+                # kernels that did not carry no trace of it in their
+                # transform module at all.
+                if options.unroll_size is not None:
+                    pipeline_schedule()
                 loops_schedule()
                 opt()
                 main_type2("loops_schedule", "loops")
