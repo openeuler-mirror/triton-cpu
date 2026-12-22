@@ -32,6 +32,7 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
@@ -42,6 +43,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
 
+#include <cstdlib>
 #include <numeric>
 #include <optional>
 #include <type_traits>
@@ -2372,6 +2374,112 @@ class CumSumConverter : public OpConversionPattern<triton::ScanOp> {
   using OpConversionPattern<triton::ScanOp>::OpConversionPattern;
 
 public:
+  static bool isSimpleForwardF32AddScan(triton::ScanOp op) {
+    if (op.getReverse())
+      return false;
+
+    Block &body = op.getRegion().front();
+    if (body.getNumArguments() != 2)
+      return false;
+
+    Operation *terminator = body.getTerminator();
+    if (terminator->getNumOperands() != 1)
+      return false;
+
+    auto add = terminator->getOperand(0).getDefiningOp<arith::AddFOp>();
+    if (!add || add.getLhs() != body.getArgument(0) ||
+        add.getRhs() != body.getArgument(1))
+      return false;
+
+    for (Operation &candidate : body.without_terminator()) {
+      if (&candidate != add.getOperation())
+        return false;
+    }
+    return true;
+  }
+
+  static bool tryLowerSimpleVectorScan(
+      triton::ScanOp op, ArrayRef<Value> sources,
+      ArrayRef<RankedTensorType> inputTypes,
+      ConversionPatternRewriter &rewriter) {
+    const char *enabled =
+        std::getenv("TRITON_SHARED_ENABLE_ACL_OPT");
+    // Keep the existing scalar lowering unless this optional fast path applies.
+    // Only the exact value "0" opts out; unset and "1" are equivalent.
+    if (enabled && enabled[0] == '0' && enabled[1] == '\0')
+      return false;
+    if (sources.size() != 1 || inputTypes.size() != 1 || op.getAxis() != 0)
+      return false;
+
+    auto inputType = inputTypes.front();
+    if (inputType.getRank() != 1 || !inputType.hasStaticShape() ||
+        !isa<Float32Type>(inputType.getElementType()) ||
+        !isSimpleForwardF32AddScan(op))
+      return false;
+
+    int64_t width = inputType.getShape().front();
+    // Bound the shuffle masks and generated IR for a single scan tile.
+    if (width <= 0 || width > 16384)
+      return false;
+
+    Location loc = op.getLoc();
+    auto elementType = inputType.getElementType();
+    auto vectorType = VectorType::get(inputType.getShape(), elementType);
+    SmallVector<Value> indices{
+        rewriter.create<arith::ConstantIndexOp>(loc, 0)};
+    auto identityMap =
+        AffineMap::getMultiDimIdentityMap(1, rewriter.getContext());
+    SmallVector<bool> inBounds{true};
+    auto inBoundsAttr = rewriter.getBoolArrayAttr(inBounds);
+    Value zero = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getZeroAttr(elementType));
+    Value prefix =
+        rewriter
+            .create<vector::TransferReadOp>(loc, vectorType, sources.front(),
+                                            indices, identityMap, zero,
+                                            /*mask=*/Value{}, inBoundsAttr)
+            .getResult();
+    Value zeroVector =
+        rewriter.create<vector::SplatOp>(loc, vectorType, zero).getResult();
+
+    // Double the inclusive prefix span at each shuffle/add stage.
+    // Lanes before the shift receive zero instead of wrapping around.
+    for (int64_t shift = 1; shift < width; shift <<= 1) {
+      SmallVector<int64_t> shuffleMask;
+      SmallVector<bool> activeLanes;
+      shuffleMask.reserve(width);
+      activeLanes.reserve(width);
+      for (int64_t lane = 0; lane < width; ++lane) {
+        shuffleMask.push_back(lane < shift ? lane : width + lane - shift);
+        activeLanes.push_back(lane >= shift);
+      }
+      Value shifted = rewriter.create<vector::ShuffleOp>(
+          loc, zeroVector, prefix, shuffleMask);
+      Value sum = rewriter.create<arith::AddFOp>(loc, prefix, shifted);
+      Value active = rewriter.create<arith::ConstantOp>(
+          loc, rewriter.getBoolVectorAttr(activeLanes));
+      // Adding padding would turn a carried -0.0 into +0.0. Keep inactive
+      // prefix lanes unchanged at every stage instead.
+      prefix = rewriter.create<arith::SelectOp>(loc, active, sum, prefix);
+    }
+
+    Value output = rewriter
+                       .create<tensor::EmptyOp>(
+                           loc, inputType.getShape(), elementType)
+                       .getResult();
+    Value result =
+        rewriter
+            .create<vector::TransferWriteOp>(
+                loc, prefix, output, indices,
+                AffineMapAttr::get(identityMap), /*mask=*/Value{},
+                inBoundsAttr)
+            .getResult();
+    op->getParentOfType<ModuleOp>().getOperation()->setAttr(
+        "triton_shared.cumsum_vector_scan", rewriter.getUnitAttr());
+    rewriter.replaceOp(op, result);
+    return true;
+  }
+
   LogicalResult
   matchAndRewrite(triton::ScanOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -2401,6 +2509,9 @@ public:
 
     int axis = op.getAxis();
     bool reverse = op.getReverse();
+
+    if (tryLowerSimpleVectorScan(op, sources, inputTypes, rewriter))
+      return success();
 
     // 2. Allocate output memrefs
     SmallVector<Value> outputMemrefs;
