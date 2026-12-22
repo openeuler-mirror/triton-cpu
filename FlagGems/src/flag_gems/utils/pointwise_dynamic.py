@@ -972,6 +972,8 @@ class WrapperGenerator:
                         code.writeline(f"tile_size{i}=tile_sizes[{i}],")
                     code.writeline("one_tile_per_cta=one_tile_per_cta,")
                 code.writeline("num_warps=num_warps,")
+                if self.config.unroll_size is not None:
+                    code.writeline(f"unroll_size={self.config.unroll_size},")
             code.writeline(")")
 
     def gen_kernel_launch_1d(
@@ -1018,6 +1020,8 @@ class WrapperGenerator:
                     code.writeline("tile_size=tile_size,")
                     code.writeline("one_tile_per_cta=one_tile_per_cta,")
                 code.writeline("num_warps=num_warps,")
+                if self.config.unroll_size is not None:
+                    code.writeline(f"unroll_size={self.config.unroll_size},")
             code.writeline(")")
 
     def gen_return(self, code: IndentedBuffer):
@@ -1302,6 +1306,7 @@ class PointwiseDynamicFunction:
             f"{'1d_tile_' if self.config.prefer_1d_tile else ''}"
             f"{'bptr' if (not self.config.prefer_1d_tile and self.config.prefer_block_pointer) else ''}"
             f"{'_contiguous_tiles' if self.config.contiguous_tiles_per_cta else ''}"
+            f"{'_unroll_size_' + str(self.config.unroll_size) if self.config.unroll_size is not None else ''}"
             ".py"
         )
 

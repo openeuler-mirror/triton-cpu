@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import triton
 
@@ -48,6 +48,9 @@ class CodeGenConfig:
     prefer_block_pointer: bool
     prefer_1d_tile: bool
     contiguous_tiles_per_cta: bool = False
+    # Optional Triton-CPU per-kernel loop unroll knob (CPUOptions.unroll_size).
+    # None keeps the launch byte-identical to the historical behavior.
+    unroll_size: Optional[int] = None
     # gen_configs: -> configs
     # prune_config: (as jit function, ) cofigs -> configs
 
